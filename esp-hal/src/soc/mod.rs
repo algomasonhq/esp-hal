@@ -101,9 +101,29 @@ cfg_select! {
 #[cfg(all(multi_core, not(esp32)))]
 pub(crate) static CACHE_SYNC_LOCK: esp_sync::RawMutex = esp_sync::RawMutex::new();
 
+/// The internal RAM the program links. On the ESP32-P4 it is the L2MEM above the L2 cache the build
+/// sets (`ESP_HAL_CONFIG_L2_CACHE_SIZE`), where the metadata's range starts above the 256 KB
+/// default.
+#[allow(unused)]
+#[inline(always)]
+pub(crate) fn dram_range() -> Range<usize> {
+    cfg_select! {
+        esp32p4 => {
+            unsafe extern "C" {
+                static ESP_HAL_L2_CACHE_SIZE: u8;
+            }
+            // L2MEM's first byte (TRM, System and Memory).
+            const L2MEM_START: usize = 0x4FF0_0000;
+            let l2_cache = &raw const ESP_HAL_L2_CACHE_SIZE as usize;
+            L2MEM_START + l2_cache..memory_range!("DRAM").end
+        }
+        _ => memory_range!("DRAM"),
+    }
+}
+
 #[allow(unused)]
 pub(crate) fn is_valid_ram_address(address: usize) -> bool {
-    addr_in_range(address, memory_range!("DRAM")) || is_uncached_ram_address(address)
+    addr_in_range(address, dram_range()) || is_uncached_ram_address(address)
 }
 
 /// Returns whether `address` is in the linked uncached sections.
@@ -135,7 +155,7 @@ pub(crate) fn is_slice_in_dram<T>(slice: &[T]) -> bool {
         return true;
     }
 
-    slice_in_range(slice, memory_range!("DRAM"))
+    slice_in_range(slice, dram_range())
 }
 
 #[allow(unused)]
