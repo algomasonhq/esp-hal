@@ -252,6 +252,9 @@ pub(crate) fn start() {
     };
     let app = shl(page, mmu.page_shift);
 
+    #[cfg(esp32p4)]
+    chip::use_128_byte_l2_lines();
+
     // The copy reads flash through the cache, each line a QIO transaction the CPU waits for. The L2 cache's autoload
     // fetches the window's next lines on each access to it, so the flash bus streams while the CPU copies: on the
     // ESP32-P4 the copy runs at about 24 MB/s with it and 17 MB/s without. The L1 data cache's autoload, added to it,

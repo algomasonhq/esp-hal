@@ -30,7 +30,7 @@ pub(crate) fn pre_init() {
 pub(crate) const CACHE_MAP_L1_ICACHE_0: u32 = 1 << 0;
 pub(crate) const CACHE_MAP_L1_ICACHE_1: u32 = 1 << 1;
 pub(crate) const CACHE_MAP_L1_DCACHE: u32 = 1 << 4;
-const CACHE_MAP_L2_CACHE: u32 = 1 << 5;
+pub(crate) const CACHE_MAP_L2_CACHE: u32 = 1 << 5;
 
 // The ROM cache function table, up to the L2 freeze functions. See `cache_internal_stub_table` in
 // ESP-IDF `esp_rom/esp32p4/include/esp32p4/rom/cache.h`.
@@ -65,7 +65,7 @@ pub(crate) fn unfreeze_ext_mem_cache() {
 /// Cache buses that back the value at `addr`.
 #[inline(always)]
 fn cache_l2_bus(addr: u32) -> u32 {
-    let internal = memory_range!("DRAM").contains(&addr);
+    let internal = crate::soc::dram_range().contains(&(addr as usize));
     if internal { 0 } else { CACHE_MAP_L2_CACHE }
 }
 

@@ -347,6 +347,7 @@ mod start {
     use crate::{
         clock::ll::MpllClkConfig,
         private::panic_free::stop,
+        ram,
         soc::{CACHE_MAP_L1_DCACHE, CACHE_MAP_L1_ICACHE_0, CACHE_MAP_L1_ICACHE_1},
         system::Cpu,
     };
@@ -354,6 +355,38 @@ mod start {
     /// The MPLL rate of every clock preset. The P4 cannot change the rate of the running MPLL.
     const MPLL: MpllClkConfig = MpllClkConfig::_500;
     const TIMING: PsramTimingParams = PsramTimingParams::MHZ_250;
+
+    /// Sets the L2 cache's line to 128 bytes, its size and ways as the bootloader left them, before
+    /// the copy: each flash read through the cache spends its command, address and dummy clocks
+    /// once a line, so 128-byte lines halve them, and the program keeps these lines. ESP-IDF's
+    /// `cache_hal_init_l2_cache` sequence, the mode set then the L2 cache emptied, every dirty line
+    /// written back first; from internal RAM, so no fetch goes through the L2 cache meanwhile, with
+    /// the start-up's interrupts masked.
+    #[ram(unstable(checked))]
+    pub(crate) fn use_128_byte_l2_lines() {
+        unsafe extern "C" {
+            fn Cache_WriteBack_All(map: u32);
+            fn Cache_Invalidate_All(map: u32);
+            fn Cache_Set_L2_Cache_Mode(size: u32, ways: u32, line: u32);
+        }
+        let conf = crate::peripherals::CACHE::regs()
+            .l2_cache_cachesize_conf()
+            .read();
+        // ESP-IDF's ROM cache codes: `CACHE_SIZE_128K` 9, `CACHE_SIZE_256K` 10,
+        // `CACHE_SIZE_512K` 11, `CACHE_8WAYS_ASSOC` 2, `CACHE_LINE_SIZE_128B` 4.
+        let size = if conf.l2_cache_cachesize_512k().bit() {
+            11
+        } else if conf.l2_cache_cachesize_256k().bit() {
+            10
+        } else {
+            9
+        };
+        unsafe {
+            Cache_WriteBack_All(CACHE_MAP_L1_DCACHE | crate::soc::CACHE_MAP_L2_CACHE);
+            Cache_Set_L2_Cache_Mode(size, 2, 4);
+            Cache_Invalidate_All(crate::soc::CACHE_MAP_L2_CACHE);
+        }
+    }
 
     #[inline(always)]
     pub(crate) fn cache_writeback(addr: u32, size: u32) {
