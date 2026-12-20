@@ -245,6 +245,12 @@ fn enable_cpll_clk_impl(_clocks: &mut ClockTree, _en: bool) {
     // PLLs are always on, for now
 }
 
+/// Calibrates the CPLL to `new_config`, unless the CPU already runs from a CPLL that holds it.
+///
+/// When the CPU runs from the CPLL, it first moves the CPU, memory, system bus and APB clocks to
+/// XTAL_CLK and leaves them there. It relies on the bus clock update group that follows in
+/// `ClockConfig::apply` (and on the `set_cpu_clocks` that follows in `restore_cpu_clock`) to move
+/// the CPU back to the CPLL, with the configured dividers.
 fn configure_cpll_clk_impl(
     _clocks: &mut ClockTree,
     _old_config: Option<CpllClkConfig>,
