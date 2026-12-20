@@ -1358,6 +1358,78 @@ impl Driver<'_> {
         Ok(())
     }
 
+    /// Returns whether a write of `write_len` bytes and a read of `read_len` bytes after it fit one
+    /// command list: START, WRITE, START, WRITE, READ, READ, STOP, seven of the eight command
+    /// registers, the transmit FIFO holding both address bytes and the written bytes, the receive
+    /// FIFO the read ones.
+    pub(super) fn write_read_fits(write_len: usize, read_len: usize) -> bool {
+        cfg!(not(i2c_master_version = "1"))
+            && write_len > 0
+            && write_len + 2 <= I2C_FIFO_SIZE
+            && (1..=I2C_CHUNK_SIZE).contains(&read_len)
+    }
+
+    /// The software timeout of a write and a read run as one command list.
+    fn write_read_deadline(&self) -> Deadline {
+        match self.config.config.software_timeout {
+            SoftwareTimeout::None => Deadline::None,
+            SoftwareTimeout::Transaction(timeout) => Deadline::Fixed(Instant::now() + timeout),
+            SoftwareTimeout::PerByte(timeout) => Deadline::PerByte(timeout),
+        }
+    }
+
+    /// Loads a write of `bytes`, a repeated START and a read of `buffer.len()` bytes as one command
+    /// list, then starts it: the controller runs the whole transfer by itself, with one completion
+    /// at its end, where a write and a read run apart take two and the CPU's turn between them.
+    fn start_write_read_operation(
+        &self,
+        address: I2cAddress,
+        bytes: &[u8],
+        buffer: &mut [u8],
+        deadline: Deadline,
+    ) -> Result<Option<Instant>, Error> {
+        let cmd_iterator = &mut self.regs().comd_iter();
+        self.setup_write(address, bytes, true, false, cmd_iterator)?;
+        self.setup_read(address, buffer, true, true, false, cmd_iterator)?;
+        add_cmd(cmd_iterator, Command::Stop)?;
+        self.start_transmission();
+        Ok(deadline.start(bytes.len() + buffer.len() + 2 * address.bytes()))
+    }
+
+    /// Writes `bytes` then reads into `buffer` after a repeated START, as one command list, for a
+    /// transfer [`Self::write_read_fits`].
+    pub(super) fn write_read_one_list_blocking(
+        &self,
+        address: I2cAddress,
+        bytes: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<(), Error> {
+        address.validate()?;
+        self.ensure_idle_blocking();
+        let deadline = self.write_read_deadline();
+        self.reset_before_transmission();
+        let deadline = self.start_write_read_operation(address, bytes, buffer, deadline)?;
+        self.wait_for_completion_blocking(deadline)?;
+        self.read_all_from_fifo(buffer)
+    }
+
+    /// Writes `bytes` then reads into `buffer` after a repeated START, as one command list, for a
+    /// transfer [`Self::write_read_fits`].
+    pub(super) async fn write_read_one_list(
+        &self,
+        address: I2cAddress,
+        bytes: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<(), Error> {
+        address.validate()?;
+        self.ensure_idle().await;
+        let deadline = self.write_read_deadline();
+        self.reset_before_transmission();
+        let deadline = self.start_write_read_operation(address, bytes, buffer, deadline)?;
+        self.wait_for_completion(deadline).await?;
+        self.read_all_from_fifo(buffer)
+    }
+
     pub(super) fn transaction_impl<'a>(
         &self,
         address: I2cAddress,

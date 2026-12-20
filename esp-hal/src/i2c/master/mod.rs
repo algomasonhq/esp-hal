@@ -945,6 +945,15 @@ impl<'d> I2c<'d, Async> {
         write_buffer: &[u8],
         read_buffer: &mut [u8],
     ) -> Result<(), Error> {
+        let address = address.into();
+        if Driver::write_read_fits(write_buffer.len(), read_buffer.len()) {
+            let _clock_guard = I2cClockGuard::new(self.i2c.info());
+            return self
+                .driver()
+                .write_read_one_list(address, write_buffer, read_buffer)
+                .await
+                .inspect_err(|error| self.internal_recover(error));
+        }
         self.transaction_async(
             address,
             &mut [Operation::Write(write_buffer), Operation::Read(read_buffer)],
@@ -1211,6 +1220,14 @@ where
         write_buffer: &[u8],
         read_buffer: &mut [u8],
     ) -> Result<(), Error> {
+        let address = address.into();
+        if Driver::write_read_fits(write_buffer.len(), read_buffer.len()) {
+            let _clock_guard = I2cClockGuard::new(self.i2c.info());
+            return self
+                .driver()
+                .write_read_one_list_blocking(address, write_buffer, read_buffer)
+                .inspect_err(|error| self.internal_recover(error));
+        }
         self.transaction(
             address,
             &mut [Operation::Write(write_buffer), Operation::Read(read_buffer)],
