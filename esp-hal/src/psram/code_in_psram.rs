@@ -255,9 +255,10 @@ pub(crate) fn start() {
     #[cfg(esp32p4)]
     chip::use_128_byte_l2_lines();
 
-    // The copy reads flash through the cache, each line a QIO transaction the CPU waits for. The L2 cache's autoload
-    // fetches the window's next lines on each access to it, so the flash bus streams while the CPU copies: on the
-    // ESP32-P4 the copy runs at about 24 MB/s with it and 17 MB/s without. The L1 data cache's autoload, added to it,
+    // The copy reads flash through the cache, each line a QIO transaction. The L2 cache's autoload fetches the
+    // window's next lines on each access to it, so the flash bus streams while the CPU copies: on the ESP32-P4, with
+    // 128-byte lines, 32.6 MB/s against QIO 80 MHz's 37.1 MB/s for a line's 20 command, address, mode and dummy
+    // clocks and 256 data clocks (29.2 MB/s with 64-byte lines). The L1 data cache's autoload, added to it,
     // measured slower.
     #[cfg(esp32p4)]
     let cache = crate::peripherals::CACHE::regs();
