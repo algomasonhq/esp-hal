@@ -464,6 +464,11 @@ impl<'d> CpuControl<'d> {
         F: FnOnce(),
         F: Send + 'a,
     {
+        // A start while the APP core runs, or starts and has not taken its closure yet, fails
+        // before it touches the closure the APP core takes.
+        if app_core_running() {
+            return Err(Error::CoreAlreadyRunning);
+        }
         let (entry, stack_top, stack_guard) =
             setup_second_core_stack(stack, stack_guard_offset, entry);
 
@@ -472,11 +477,6 @@ impl<'d> CpuControl<'d> {
             APP_CORE_CLOSURE.store(core::ptr::null_mut(), Ordering::Relaxed);
             unsafe { ManuallyDrop::drop(&mut *entry.cast::<ManuallyDrop<F>>()) };
             return Err(Error::CoreAlreadyRunning);
-        }
-
-        // A later call stores its closure in `APP_CORE_CLOSURE` also when it fails.
-        while !APP_CORE_CLOSURE.load(Ordering::Acquire).is_null() {
-            core::hint::spin_loop();
         }
 
         Ok(AppCoreGuard {

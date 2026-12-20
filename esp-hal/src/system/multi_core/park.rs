@@ -119,6 +119,14 @@ pub(crate) fn park_request(core: Option<Cpu>) -> Option<(Cpu, u32)> {
     let count = &COUNT[core as usize];
     'park: loop {
         let claim = Claim::take();
+        if core == Cpu::AppCpu && super::start::app_core_starting_now() {
+            drop(claim);
+            // The start returned before the APP core takes IPC interrupts.
+            while super::start::app_core_starting_now() {
+                core::hint::spin_loop();
+            }
+            continue 'park;
+        }
         if !takes_ipc(core) {
             drop(claim);
             // A stopping core runs until it stalls itself.

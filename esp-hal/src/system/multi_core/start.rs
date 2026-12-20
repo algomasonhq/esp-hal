@@ -11,6 +11,9 @@ use crate::{soc::cpu_control::internal_park_core, system::Cpu};
 pub(super) static APP_CORE_TAKES_IPC: AtomicBool = AtomicBool::new(false);
 /// The APP core stops itself. The core runs until it stalls itself.
 pub(super) static APP_CORE_STOPPING: AtomicBool = AtomicBool::new(false);
+/// The APP core runs between its release from reset and [`app_core_started`]: it takes no IPC
+/// interrupts yet, and the start call has returned.
+pub(super) static APP_CORE_STARTING: AtomicBool = AtomicBool::new(false);
 static APP_CORE_STACK_TOP: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 static APP_CORE_STACK_GUARD: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 static APP_CORE_ENTRY: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
@@ -18,7 +21,9 @@ static APP_CORE_ENTRY: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// Starts the APP core with the stack that ends at `stack_top`. The APP core calls `entry`, and
 /// stops when `entry` returns. The start ends all parks of the APP core.
 ///
-/// Returns `false`, and does not start the APP core, if the APP core runs.
+/// Returns `false`, and does not start the APP core, if the APP core runs. Returns as soon as the
+/// APP core is released from reset, without waiting for it: the APP core takes IPC interrupts from
+/// [`app_core_started`] on, and a park of the APP core waits for that.
 ///
 /// # Safety
 ///
@@ -41,17 +46,18 @@ pub(super) unsafe fn start_app_core(
     APP_CORE_ENTRY.store(entry as *mut (), Ordering::Release);
 
     app_core_starting();
+    APP_CORE_STARTING.store(true, Ordering::SeqCst);
     crate::soc::cpu_control::start_core1(start_core1_init as *const u32);
 
     unsafe { internal_park_core(Cpu::AppCpu, false) };
 
-    // The APP core can hold a lock during startup. The flash driver must not park the APP
-    // core before startup ends.
-    while !app_core_takes_ipc() {
-        core::hint::spin_loop();
-    }
-
     true
+}
+
+/// Returns whether the APP core is between its release from reset and [`app_core_started`]. The
+/// APP core can hold a lock then, so a park of the APP core waits for the start to end.
+pub(super) fn app_core_starting_now() -> bool {
+    APP_CORE_STARTING.load(Ordering::SeqCst)
 }
 
 /// Marks the APP core as not running code of this program, and resets its park state, before the
@@ -73,7 +79,8 @@ fn app_core_started() {
     debug_assert_eq!(Cpu::current(), Cpu::AppCpu);
     #[cfg(riscv)]
     crate::interrupt::ipc::install_app();
-    APP_CORE_TAKES_IPC.store(true, Ordering::Release);
+    APP_CORE_TAKES_IPC.store(true, Ordering::SeqCst);
+    APP_CORE_STARTING.store(false, Ordering::SeqCst);
 }
 
 /// Returns `true` if [`super::CpuControl`] started the APP core in this boot, and the core has not
@@ -86,8 +93,11 @@ pub(crate) fn app_core_takes_ipc() -> bool {
 /// Returns whether the APP core runs code of this program.
 #[unsafe(export_name = "esp_hal_app_core_running")]
 pub(super) fn app_core_running() -> bool {
-    // A stopping APP core takes no IPC interrupts, but runs until it stalls itself.
-    (app_core_takes_ipc() || APP_CORE_STOPPING.load(Ordering::SeqCst))
+    // A starting APP core takes no IPC interrupts yet, and a stopping one runs until it stalls
+    // itself.
+    (app_core_takes_ipc()
+        || APP_CORE_STARTING.load(Ordering::SeqCst)
+        || APP_CORE_STOPPING.load(Ordering::SeqCst))
         && crate::soc::cpu_control::is_running(Cpu::AppCpu)
 }
 
