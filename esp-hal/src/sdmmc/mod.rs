@@ -405,8 +405,12 @@ const DESC_FIRST: u32 = 1 << 3;
 const DESC_CHAINED: u32 = 1 << 4;
 const DESC_OWN: u32 = 1 << 31;
 
-/// One 16-byte IDMAC linked-list descriptor.
-#[repr(C, align(4))]
+/// One 16-byte IDMAC linked-list descriptor, alone on its 64-byte cache line. A refill writes back
+/// the lines of the descriptors it rewrote; with two descriptors on a line, that write-back would
+/// also put back the other's `OWN` bit, read before the IDMAC cleared it, and hand the IDMAC a
+/// descriptor it had finished. The descriptors are chained (`DESC_CHAINED`), so the padding
+/// between them is never read.
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Desc {
     flags: u32,
