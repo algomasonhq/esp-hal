@@ -252,7 +252,30 @@ pub(crate) fn start() {
     };
     let app = shl(page, mmu.page_shift);
 
+    // The copy reads flash through the cache, each line a QIO transaction the CPU waits for. The L2 cache's autoload
+    // fetches the window's next lines on each access to it, so the flash bus streams while the CPU copies: on the
+    // ESP32-P4 the copy runs at about 24 MB/s with it and 17 MB/s without. The L1 data cache's autoload, added to it,
+    // measured slower.
+    #[cfg(esp32p4)]
+    let cache = crate::peripherals::CACHE::regs();
+    #[cfg(esp32p4)]
+    cache
+        .l2_cache_autoload_sct0_addr()
+        .write(|w| unsafe { w.bits(mmu.entry_addr(spare)) });
+    #[cfg(esp32p4)]
+    cache
+        .l2_cache_autoload_sct0_size()
+        .write(|w| unsafe { w.bits(mmu.page_size()) });
+    // Enabled, ascending, triggered by a miss or a hit, on section 0.
+    #[cfg(esp32p4)]
+    cache
+        .l2_cache_autoload_ctrl()
+        .write(|w| unsafe { w.bits(1 | (2 << 3) | (1 << 8)) });
+
     copy_segments(&mut flash, app, size as u32);
+
+    #[cfg(esp32p4)]
+    cache.l2_cache_autoload_ctrl().write(|w| unsafe { w.bits(0) });
 
     APP_OFFSET.store(app, Ordering::Relaxed);
 }
