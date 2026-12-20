@@ -1814,6 +1814,44 @@ impl<'d, const S: u8> Slot<'d, S, Async> {
         }
     }
 
+    /// Reads `buf.len() / block_size` blocks into `buf` with `cmd_index`, CMD17 for one block or
+    /// CMD18 for more, which the controller ends with its own CMD12: one DMA job, woken by the
+    /// controller's interrupt, its descriptors refilled from it. Any buffer: its cache-unaligned
+    /// ends go through the engine's bounce buffer.
+    pub async fn read_blocks(
+        &mut self,
+        cmd_index: u8,
+        arg: u32,
+        buf: &mut [u8],
+        block_size: u16,
+    ) -> Result<[u32; 4], MmcError> {
+        let mut session = lock_engine(slot_id(S)).await?;
+        let count = (buf.len() / usize::from(block_size)) as u32;
+        let auto_stop = needs_auto_stop(cmd_index, count);
+        session
+            .read_async(slot_id(S), cmd_index, arg, buf, block_size, auto_stop)
+            .await
+    }
+
+    /// Writes `buf.len() / block_size` blocks from `buf` with `cmd_index`, CMD24 for one block or
+    /// CMD25 for more, which the controller ends with its own CMD12: one DMA job, woken by the
+    /// controller's interrupt, then the card's programming busy waited out on its busy-clear
+    /// interrupt.
+    pub async fn write_blocks(
+        &mut self,
+        cmd_index: u8,
+        arg: u32,
+        buf: &[u8],
+        block_size: u16,
+    ) -> Result<[u32; 4], MmcError> {
+        let mut session = lock_engine(slot_id(S)).await?;
+        let count = (buf.len() / usize::from(block_size)) as u32;
+        let auto_stop = needs_auto_stop(cmd_index, count);
+        session
+            .write_async(slot_id(S), cmd_index, arg, buf, block_size, auto_stop)
+            .await
+    }
+
     /// Waits for the SDIO card interrupt (card pulls DAT1 low).
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub fn wait_for_sdio_interrupt(&mut self) -> impl Future<Output = ()> {
