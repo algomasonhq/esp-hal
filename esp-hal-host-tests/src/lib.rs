@@ -14,6 +14,7 @@ macro_rules! debug {
     };
 }
 
+mod bus_clock_order;
 mod ipc;
 
 // The included files name their dependencies as `crate::` items.

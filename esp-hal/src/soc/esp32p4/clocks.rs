@@ -17,10 +17,13 @@
     reason = "CPU frequency variant names follow the chip-spec MHz convention"
 )]
 
+use self::bus_clock_order::{BusClockStep, bus_clock_order};
 use crate::{
     peripherals::{HP_SYS_CLKRST, LP_AON_CLKRST, PMU},
     soc::{regi2c, update_bus_clocks},
 };
+
+mod bus_clock_order;
 
 define_clock_tree_types!();
 
@@ -149,8 +152,91 @@ impl ClockConfig {
 
 // BUS_CLOCK_UPDATE
 
-fn bus_clock_update_exit_impl(_group: &mut BusClockUpdate<'_>) {
-    update_bus_clocks();
+// The configure functions of the group's nodes write no registers. The update applies the CPU root
+// clock and the dividers together, in the order that TRM section 12.3.1 requires.
+fn bus_clock_update_exit_impl(group: &mut BusClockUpdate<'_>) {
+    set_cpu_clocks(CpuClocks::configured(group.clocks));
+}
+
+/// The CPU root clock, and the CPU, memory, system bus and APB clock dividers. Each divider is the
+/// divisor minus one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CpuClocks {
+    root: CpuRootClkConfig,
+    cpu: u8,
+    mem: u8,
+    sys: u8,
+    apb: u8,
+}
+
+impl CpuClocks {
+    /// The clocks of the light sleep. With the dividers of a CPLL configuration, the CPU clock
+    /// could fall below the 20 MHz of the PSRAM low-speed mode.
+    const XTAL: Self = Self {
+        root: CpuRootClkConfig::Xtal,
+        cpu: 0,
+        mem: 0,
+        sys: 0,
+        apb: 0,
+    };
+
+    /// Reads the clocks from the registers.
+    fn read() -> Self {
+        let regs = HP_SYS_CLKRST::regs();
+        Self {
+            root: cpu_root_clk_selection(),
+            cpu: regs.root_clk_ctrl0().read().cpu_clk_div_num().bits(),
+            mem: regs.root_clk_ctrl1().read().mem_clk_div_num().bits(),
+            sys: regs.root_clk_ctrl1().read().sys_clk_div_num().bits(),
+            apb: regs.root_clk_ctrl2().read().apb_clk_div_num().bits(),
+        }
+    }
+
+    /// The clocks that the clock tree holds. A node that the clock tree does not hold keeps its
+    /// register value.
+    fn configured(clocks: &ClockTree) -> Self {
+        let now = Self::read();
+        Self {
+            root: clocks.cpu_root_clk.unwrap_or(now.root),
+            cpu: clocks.cpu_clk.map_or(now.cpu, |c| c.divisor() as u8),
+            mem: clocks.mem_clk.map_or(now.mem, |c| c.divisor() as u8),
+            sys: clocks.sys_clk.map_or(now.sys, |c| c.divisor() as u8),
+            apb: clocks.apb_clk.map_or(now.apb, |c| c.divisor() as u8),
+        }
+    }
+
+    fn cpu_hz(&self) -> u32 {
+        cpu_root_clk_config_frequency(self.root) / (self.cpu as u32 + 1)
+    }
+}
+
+/// Changes the CPU root clock and the dividers to `to`. Each divider that changes applies with its
+/// own bus clock update. One update for more than one divider can corrupt the instructions that the
+/// cache fetches from flash during the update.
+fn set_cpu_clocks(to: CpuClocks) {
+    let from = CpuClocks::read();
+    for step in bus_clock_order(from.cpu_hz(), to.cpu_hz()) {
+        match step {
+            BusClockStep::Root if from.root != to.root => write_cpu_root_clk(to.root),
+            BusClockStep::Cpu if from.cpu != to.cpu => {
+                write_cpu_clk_divider(to.cpu);
+                update_bus_clocks();
+            }
+            BusClockStep::Mem if from.mem != to.mem => {
+                write_mem_clk_divider(to.mem);
+                update_bus_clocks();
+            }
+            BusClockStep::Sys if from.sys != to.sys => {
+                write_sys_clk_divider(to.sys);
+                update_bus_clocks();
+            }
+            BusClockStep::Apb if from.apb != to.apb => {
+                write_apb_clk_divider(to.apb);
+                update_bus_clocks();
+            }
+            _ => {}
+        }
+    }
 }
 
 // CPLL_CLK
@@ -164,13 +250,6 @@ fn configure_cpll_clk_impl(
     _old_config: Option<CpllClkConfig>,
     new_config: CpllClkConfig,
 ) {
-    // Calibration starts before the analog configuration is written, and stops
-    // after the PLL reports that calibration ended.
-    // Ref: IDF rtc_clk_cpll_configure (esp32p4).
-    HP_SYS_CLKRST::regs()
-        .ana_pll_ctrl0()
-        .modify(|_, w| w.cpu_pll_cal_stop().clear_bit());
-
     // div7_0 = (freq_mhz / 40) - 1
     let div7_0: u8 = match new_config {
         CpllClkConfig::_360 => 9,
@@ -179,6 +258,27 @@ fn configure_cpll_clk_impl(
 
     let lref: u8 = 0x50; // dchgp=5, div_ref=0, oc_enb_fcal=0
     let dcur: u8 = 0x73; // dlref_sel=1, dhref_sel=3, dcur=3
+
+    // The CPU runs from the CPLL, so the CPLL is calibrated.
+    let cpu_on_cpll = cpu_root_clk_selection() == CpuRootClkConfig::Cpll;
+    if cpu_on_cpll
+        && regi2c::I2C_CPLL_OC_REF_DIV.read() == lref
+        && regi2c::I2C_CPLL_OC_DIV_7_0.read() == div7_0
+        && regi2c::I2C_CPLL_OC_DCUR.read() == dcur
+    {
+        return;
+    }
+    // The CPU runs from XTAL_CLK while the CPLL calibrates to a new frequency.
+    if cpu_on_cpll {
+        set_cpu_clocks(CpuClocks::XTAL);
+    }
+
+    // Calibration starts before the analog configuration is written, and stops
+    // after the PLL reports that calibration ended.
+    // Ref: IDF rtc_clk_cpll_configure (esp32p4).
+    HP_SYS_CLKRST::regs()
+        .ana_pll_ctrl0()
+        .modify(|_, w| w.cpu_pll_cal_stop().clear_bit());
 
     regi2c::I2C_CPLL_OC_REF_DIV.write_reg(lref);
     regi2c::I2C_CPLL_OC_DIV_7_0.write_reg(div7_0);
@@ -364,14 +464,61 @@ fn configure_mpll_clk_impl(
     );
 }
 
-// CPU_ROOT_CLK (mux: XTAL / CPLL / RC_FAST)
+// CPU_ROOT_CLK, CPU_CLK, MEM_CLK, SYS_CLK and APB_CLK: `bus_clock_update_exit_impl` writes the
+// registers.
+
 fn configure_cpu_root_clk_impl(
     _group: &mut BusClockUpdate<'_>,
     _old_selector: Option<CpuRootClkConfig>,
-    new_selector: CpuRootClkConfig,
+    _new_selector: CpuRootClkConfig,
 ) {
+}
+
+fn configure_cpu_clk_impl(
+    _group: &mut BusClockUpdate<'_>,
+    _old_config: Option<CpuClkConfig>,
+    _new_config: CpuClkConfig,
+) {
+}
+
+fn configure_mem_clk_impl(
+    _group: &mut BusClockUpdate<'_>,
+    _old_config: Option<MemClkConfig>,
+    _new_config: MemClkConfig,
+) {
+}
+
+fn configure_sys_clk_impl(
+    _group: &mut BusClockUpdate<'_>,
+    _old_config: Option<SysClkConfig>,
+    _new_config: SysClkConfig,
+) {
+}
+
+fn configure_apb_clk_impl(
+    _group: &mut BusClockUpdate<'_>,
+    _old_config: Option<ApbClkConfig>,
+    _new_config: ApbClkConfig,
+) {
+}
+
+fn cpu_root_clk_selection() -> CpuRootClkConfig {
+    match LP_AON_CLKRST::regs()
+        .lp_aonclkrst_hp_clk_ctrl()
+        .read()
+        .lp_aonclkrst_hp_root_clk_src_sel()
+        .bits()
+    {
+        0 => CpuRootClkConfig::Xtal,
+        1 => CpuRootClkConfig::Cpll,
+        _ => CpuRootClkConfig::RcFast,
+    }
+}
+
+// The bus clock update does not control the selection. It applies at once.
+fn write_cpu_root_clk(selector: CpuRootClkConfig) {
     //      LP_AON_CLKRST.hp_clk_ctrl.hp_root_clk_src_sel: 0=XTAL, 1=CPLL, 2=RC_FAST
-    let sel = match new_selector {
+    let sel = match selector {
         CpuRootClkConfig::Xtal => 0,
         CpuRootClkConfig::Cpll => 1,
         CpuRootClkConfig::RcFast => 2,
@@ -381,47 +528,30 @@ fn configure_cpu_root_clk_impl(
         .modify(|_, w| unsafe { w.lp_aonclkrst_hp_root_clk_src_sel().bits(sel) });
 }
 
-// CPU_CLK divider
-fn configure_cpu_clk_impl(
-    _group: &mut BusClockUpdate<'_>,
-    _old_config: Option<CpuClkConfig>,
-    new_config: CpuClkConfig,
-) {
+fn write_cpu_clk_divider(divider: u8) {
     HP_SYS_CLKRST::regs()
         .root_clk_ctrl0()
         .modify(|_, w| unsafe {
-            w.cpu_clk_div_num().bits(new_config.divisor as u8);
+            w.cpu_clk_div_num().bits(divider);
             w.cpu_clk_div_numerator().bits(0);
             w.cpu_clk_div_denominator().bits(0)
         });
 }
 
-// MEM_CLK
-
-fn configure_mem_clk_impl(
-    _group: &mut BusClockUpdate<'_>,
-    _old_config: Option<MemClkConfig>,
-    new_config: MemClkConfig,
-) {
+fn write_mem_clk_divider(divider: u8) {
     HP_SYS_CLKRST::regs()
         .root_clk_ctrl1()
         .modify(|_, w| unsafe {
-            w.mem_clk_div_num().bits(new_config.divisor as u8);
+            w.mem_clk_div_num().bits(divider);
             w.mem_clk_div_numerator().bits(0);
             w.mem_clk_div_denominator().bits(0)
         });
 }
 
-// SYS_CLK
-
-fn configure_sys_clk_impl(
-    _group: &mut BusClockUpdate<'_>,
-    _old_config: Option<SysClkConfig>,
-    new_config: SysClkConfig,
-) {
+fn write_sys_clk_divider(divider: u8) {
     HP_SYS_CLKRST::regs()
         .root_clk_ctrl1()
-        .modify(|_, w| unsafe { w.sys_clk_div_num().bits(new_config.divisor as u8) });
+        .modify(|_, w| unsafe { w.sys_clk_div_num().bits(divider) });
     HP_SYS_CLKRST::regs()
         .root_clk_ctrl2()
         .modify(|_, w| unsafe {
@@ -430,17 +560,11 @@ fn configure_sys_clk_impl(
         });
 }
 
-// APB_CLK
-
-fn configure_apb_clk_impl(
-    _group: &mut BusClockUpdate<'_>,
-    _old_config: Option<ApbClkConfig>,
-    new_config: ApbClkConfig,
-) {
+fn write_apb_clk_divider(divider: u8) {
     HP_SYS_CLKRST::regs()
         .root_clk_ctrl2()
         .modify(|_, w| unsafe {
-            w.apb_clk_div_num().bits(new_config.divisor as u8);
+            w.apb_clk_div_num().bits(divider);
             w.apb_clk_div_numerator().bits(0)
         });
     HP_SYS_CLKRST::regs()
@@ -452,36 +576,16 @@ fn configure_apb_clk_impl(
 // clock tree stores.
 // See <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_hw_support/port/esp32p4/rtc_clk.c#L520-L526>.
 
-/// With the dividers of a CPLL configuration, the CPU clock could fall below the 20 MHz of the
-/// PSRAM low-speed mode.
-pub(crate) fn switch_cpu_clock_to_xtal(clocks: &mut ClockTree) {
-    clocks.bus_clock_update(|group| {
-        configure_cpu_root_clk_impl(group, None, CpuRootClkConfig::Xtal);
-        configure_cpu_clk_impl(group, None, CpuClkConfig::new(0));
-        configure_mem_clk_impl(group, None, MemClkConfig::new(0));
-        configure_sys_clk_impl(group, None, SysClkConfig::new(0));
-        configure_apb_clk_impl(group, None, ApbClkConfig::new(0));
-    });
+pub(crate) fn switch_cpu_clock_to_xtal(_clocks: &mut ClockTree) {
+    set_cpu_clocks(CpuClocks::XTAL);
 }
 
-/// The CPLL loses its calibration in the sleep. The root clock switches last, because the bus
-/// clock update does not control it.
+/// The CPLL loses its calibration in the sleep.
 pub(crate) fn restore_cpu_clock(clocks: &mut ClockTree) {
     if clocks.cpll_clk_refcount > 0 {
         configure_cpll_clk_impl(clocks, None, unwrap!(clocks.cpll_clk));
     }
-    let apb_clk = unwrap!(clocks.apb_clk());
-    let sys_clk = unwrap!(clocks.sys_clk());
-    let mem_clk = unwrap!(clocks.mem_clk());
-    let cpu_clk = unwrap!(clocks.cpu_clk());
-    let cpu_root_clk = unwrap!(clocks.cpu_root_clk());
-    clocks.bus_clock_update(|group| {
-        configure_apb_clk_impl(group, None, apb_clk);
-        configure_sys_clk_impl(group, None, sys_clk);
-        configure_mem_clk_impl(group, None, mem_clk);
-        configure_cpu_clk_impl(group, None, cpu_clk);
-    });
-    clocks.bus_clock_update(|group| configure_cpu_root_clk_impl(group, None, cpu_root_clk));
+    set_cpu_clocks(CpuClocks::configured(clocks));
 }
 
 // IOMUX_FUNCTION_CLOCK
