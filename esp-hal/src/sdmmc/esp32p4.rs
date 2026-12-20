@@ -44,18 +44,30 @@ pub fn chip_setup() {
 }
 
 /// Programs the module clock in `HP_SYS_CLKRST` (P4 keeps the divider/source
-/// outside the SDHOST block; see `sdmmc_ll`). Source fixed at PLL160M.
-pub fn set_module_clock(_source: ClockSource, div: u8) {
+/// outside the SDHOST block; see `sdmmc_ll`): `PLL_F160M`, or the SDIO PLL.
+pub fn set_module_clock(source: ClockSource, div: u8) {
     let c = crate::peripherals::HP_SYS_CLKRST::regs();
 
-    // Enable the PLL_F160M reference clock that feeds the SDMMC LS clock
-    // (esp-idf `esp_clk_tree_enable_src`). Without this gate `cclk_in` stays at
-    // 0, the controller never clocks, and every command times out.
-    c.ref_clk_ctrl2()
-        .modify(|_, w| w.ref_160m_clk_en().set_bit());
+    let sdio_pll = match source {
+        ClockSource::Pll160m => {
+            // Enable the PLL_F160M reference clock that feeds the SDMMC LS clock
+            // (esp-idf `esp_clk_tree_enable_src`). Without this gate `cclk_in` stays at
+            // 0, the controller never clocks, and every command times out.
+            c.ref_clk_ctrl2()
+                .modify(|_, w| w.ref_160m_clk_en().set_bit());
+            false
+        }
+        ClockSource::SdioPll => {
+            enable_sdio_pll();
+            true
+        }
+    };
 
+    // The low-speed clock's source: 0 `PLL_F160M`, 1 the SDIO PLL's `SDIO_PLL0_CLK`, which TRM
+    // v1.0 §12.2 names the source of SDIO's low-speed clock (the register's own description
+    // lists `APLL_CLK` for 1; esp-idf `sdmmc_ll_select_clk_source` selects the SDIO PLL with it).
     c.peri_clk_ctrl01().modify(|_, w| {
-        w.sdio_ls_clk_src_sel().bit(false); // PLL_F160M
+        w.sdio_ls_clk_src_sel().bit(sdio_pll);
         w.sdio_ls_clk_en().set_bit()
     });
 
@@ -98,6 +110,28 @@ pub fn set_module_clock(_source: ClockSource, div: u8) {
         .modify(|_, w| w.sdio_ls_clk_edge_cfg_update().set_bit());
     c.peri_clk_ctrl02()
         .modify(|_, w| w.sdio_ls_clk_edge_cfg_update().clear_bit());
+}
+
+/// Powers the SDIO PLL and opens its three clocks (esp-idf `sdmmc_ll_enable_sdio_pll`): `PMU`'s
+/// `SDIO_PLL_XPD` (`PMU_RF_PWC_REG` bit 25), the PLL's power, I2C and clock gate held high
+/// (`PMU_IMM_HP_CK_POWER_REG` bits 30, 26 and 20), and `LP_AONCLKRST_HP_SDIO_PLL0/1/2_CLK_EN`.
+/// It runs at its default 200 MHz from the 40 MHz crystal.
+fn enable_sdio_pll() {
+    let pmu = crate::peripherals::PMU::regs();
+    pmu.rf_pwc().modify(|_, w| w.sdio_pll_xpd().set_bit());
+    const TIE_HIGH_GLOBAL_SDIOPLL_ICG: u32 = 1 << 20;
+    const TIE_HIGH_XPD_SDIOPLL_I2C: u32 = 1 << 26;
+    const TIE_HIGH_XPD_SDIOPLL: u32 = 1 << 30;
+    pmu.imm_hp_ck_power().modify(|r, w| unsafe {
+        w.bits(r.bits() | TIE_HIGH_GLOBAL_SDIOPLL_ICG | TIE_HIGH_XPD_SDIOPLL_I2C | TIE_HIGH_XPD_SDIOPLL)
+    });
+    crate::peripherals::LP_AON_CLKRST::regs()
+        .lp_aonclkrst_hp_clk_ctrl()
+        .modify(|_, w| {
+            w.lp_aonclkrst_hp_sdio_pll0_clk_en().set_bit();
+            w.lp_aonclkrst_hp_sdio_pll1_clk_en().set_bit();
+            w.lp_aonclkrst_hp_sdio_pll2_clk_en().set_bit()
+        });
 }
 
 /// Card-clock frequency at which the P4 DLL delay path is used (SDR104).

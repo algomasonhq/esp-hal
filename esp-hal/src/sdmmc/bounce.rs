@@ -91,6 +91,8 @@ impl Bounce {
     pub fn read_finish(&mut self, buf: &mut [u8], split: Split) {
         let len = buf.len();
         let scratch = self.buf.get_ref();
+        // Lines the cache brought in during the transfer are stale.
+        scratch.invalidate();
         buf[..split.head].copy_from_slice(&scratch[..split.head]);
         buf[len - split.tail..]
             .copy_from_slice(&scratch[BOUNCE_TAIL_OFF..BOUNCE_TAIL_OFF + split.tail]);

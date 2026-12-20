@@ -361,7 +361,7 @@ mod start {
     /// once a line, so 128-byte lines halve them, and the program keeps these lines. ESP-IDF's
     /// `cache_hal_init_l2_cache` sequence, the mode set then the L2 cache emptied, every dirty line
     /// written back first; from internal RAM, so no fetch goes through the L2 cache meanwhile, with
-    /// the start-up's interrupts masked.
+    /// `MIE` clear.
     #[ram(unstable(checked))]
     pub(crate) fn use_128_byte_l2_lines() {
         unsafe extern "C" {
@@ -381,10 +381,18 @@ mod start {
         } else {
             9
         };
+        // `MIE` clear across the change, whatever the caller holds: an interrupt taken between the
+        // write-back and the drop could dirty a line the drop then loses, or fetch its handler
+        // through an L2 cache half switched.
+        let mstatus: usize;
         unsafe {
+            core::arch::asm!("csrrci {0}, mstatus, 8", out(reg) mstatus);
             Cache_WriteBack_All(CACHE_MAP_L1_DCACHE | crate::soc::CACHE_MAP_L2_CACHE);
             Cache_Set_L2_Cache_Mode(size, 2, 4);
             Cache_Invalidate_All(crate::soc::CACHE_MAP_L2_CACHE);
+            if mstatus & 8 != 0 {
+                core::arch::asm!("csrsi mstatus, 8");
+            }
         }
     }
 

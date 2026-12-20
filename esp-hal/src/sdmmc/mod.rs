@@ -82,6 +82,11 @@ pub enum ClockSource {
     /// 160 MHz PLL.
     #[cfg(not(esp32s31))]
     Pll160m,
+    /// The SDIO PLL, 200 MHz (`SDIO_PLL0_CLK`, TRM v1.0 §12.2): with the module divider at 2 and the
+    /// card divider at 1 it gives High Speed's 50 MHz exactly, which `PLL_F160M` by integer
+    /// dividers cannot.
+    #[cfg(esp32p4)]
+    SdioPll,
     /// Configured MPLL clock.
     #[cfg(esp32s31)]
     Mpll,
@@ -354,13 +359,18 @@ impl From<DmaBufError> for MmcError {
     }
 }
 
+/// High Speed's card clock, the most the 3.3 V bus allows (SD Physical Layer Simplified
+/// Specification §6.6.2).
+const HIGH_SPEED_HZ: u32 = 50_000_000;
+
 /// Spin-poll bound for self-clearing hardware bits.
 const POLL_LIMIT: u32 = 1_000_000;
 
-/// Upper bound for the card to release DAT0 after an R1b command in async mode.
-///
-/// Generous because `CMD38` (erase) is R1b and may keep the card busy for seconds.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest a card may hold DAT0 busy after an R1b command or a written block: the SD Physical
+/// Layer Simplified Specification's write timeout, 250 ms for SDSC and SDHC and 500 ms for SDXC
+/// (§4.6.2.2), the larger here. Erase (`CMD38`), whose busy the card's SD Status sets, is not
+/// issued by this driver.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Interval between DAT0 busy checks in async mode.
 const BUSY_POLL_INTERVAL: Duration = Duration::from_micros(100);
@@ -430,6 +440,8 @@ struct Transfer {
     /// Index of the segment currently being linked into descriptors.
     seg: usize,
     next_desc: usize,
+    /// Descriptors linked so far.
+    linked: usize,
 }
 
 impl Transfer {
@@ -439,6 +451,7 @@ impl Transfer {
             segs: [(ptr, len), (0, 0), (0, 0)],
             seg: 0,
             next_desc: 0,
+            linked: 0,
         }
     }
 
@@ -450,6 +463,7 @@ impl Transfer {
             segs: [head, middle, tail],
             seg: 0,
             next_desc: 0,
+            linked: 0,
         }
     }
 
@@ -654,7 +668,6 @@ impl EngineSession {
 
         let mut ring = ring();
         *ring.reborrow().into_inner() = [Desc::ZERO; RING_LEN];
-        ring[0].flags |= DESC_FIRST;
         fill_descriptors(ring.reborrow(), &mut t, RING_LEN);
         enable_idmac(ring.as_ptr() as u32);
         r.pldmnd().write(|w| unsafe { w.bits(1) });
@@ -773,7 +786,6 @@ impl EngineSession {
 
         let mut ring = ring();
         *ring.reborrow().into_inner() = [Desc::ZERO; RING_LEN];
-        ring[0].flags |= DESC_FIRST;
         fill_descriptors(ring.reborrow(), &mut t, RING_LEN);
         enable_idmac(ring.as_ptr() as u32);
         r.pldmnd().write(|w| unsafe { w.bits(1) });
@@ -814,6 +826,12 @@ impl EngineSession {
                 .transfer_async(slot, index, arg, false, transfer, block_size, auto_stop)
                 .await?;
 
+            // Lines of the middle brought in during the transfer, by the cache's prefetch, are stale.
+            let middle = &buf[split.head..buf.len() - split.tail];
+            if !middle.is_empty() {
+                // SAFETY: `Bounce::split` made the middle DMA-aligned in address and length.
+                unsafe { DmaAlignedRef::new_unchecked(middle) }.invalidate();
+            }
             self.bounce.read_finish(buf, split);
             return Ok(resp);
         }
@@ -821,6 +839,10 @@ impl EngineSession {
         let mut dma = DmaAlignedMut::new(buf)?;
         let ptr = dma_ptr(dma.reborrow())?;
         let total = dma.len();
+        // Drop the buffer's lines before the IDMAC writes it: a dirty line evicted during the
+        // transfer would overwrite the card's bytes in memory.
+        #[cfg(any(soc_internal_memory_cached, dma_can_access_psram))]
+        dma.invalidate();
         let resp = self
             .transfer_async(
                 slot,
@@ -948,7 +970,9 @@ impl Settings {
     };
 
     fn set_slot_bus(&mut self, slot: SlotId, width: BusWidth, hz: u32) -> Result<(), Error> {
-        if hz == 0 || hz > 40_000_000 {
+        // High Speed's 50 MHz, the most the 3.3 V bus allows (SD Physical Layer Simplified
+        // Specification §6.6.2).
+        if hz == 0 || hz > HIGH_SPEED_HZ {
             return Err(Error::Unsupported);
         }
         let idx = slot.index() as usize;
@@ -1718,6 +1742,9 @@ impl<'d, const S: u8, Dm: DriverMode> Slot<'d, S, Dm> {
         with_engine_try(slot, |session| {
             let total = buf.len();
             let ptr = dma_ptr(buf.reborrow())?;
+            // As in `read_async`: no dirty line of the buffer may be evicted over the IDMAC's bytes.
+            #[cfg(any(soc_internal_memory_cached, dma_can_access_psram))]
+            buf.invalidate();
             let resp = session.transfer_blocking(
                 slot,
                 cmd_index,
@@ -1982,7 +2009,7 @@ impl<'d, const S: u8> sdio::MmcBus for Slot<'d, S, Async> {
         if matches!(w, BusWidth::Bit8) && self.data_pins < 8 {
             return Err(MmcError::Unsupported);
         }
-        if hz > 40_000_000 {
+        if hz > HIGH_SPEED_HZ {
             return Err(MmcError::Unsupported);
         }
         self.set_bus_low_level(w, hz)?;
@@ -2009,7 +2036,7 @@ impl<'d, const S: u8> sdio::MmcBus for Slot<'d, S, Async> {
     }
 
     fn supports_frequency(&self) -> u32 {
-        40_000_000
+        HIGH_SPEED_HZ
     }
 }
 
@@ -2210,9 +2237,11 @@ fn map_rintsts(sts: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// Polls DAT0 until the card releases the busy signal.
+/// Polls DAT0 until the card releases the busy signal, at most [`BUSY_TIMEOUT`].
 fn wait_busy_cleared() -> Result<(), Error> {
-    poll_until(|| !SDHOST::regs().status().read().data_busy().bit_is_set())
+    poll_until_timeout(BUSY_TIMEOUT, || {
+        !SDHOST::regs().status().read().data_busy().bit_is_set()
+    })
 }
 
 /// Validates a buffer address for the SDMMC IDMAC and returns its DMA pointer.
@@ -2303,8 +2332,11 @@ fn run_data_phase(
     Ok(())
 }
 
-/// Counts descriptors the engine has released, starting at `next`.
+/// Counts descriptors the engine has released, starting at `next`. The engine clears `OWN` in memory, so the
+/// ring's cached line is dropped first: read stale, every descriptor would still look owned and none refilled.
 fn free_descriptors(ring: DmaAlignedMut<'_, [Desc; RING_LEN]>, next: usize) -> usize {
+    #[cfg(soc_internal_memory_cached)]
+    ring.invalidate();
     let mut count = 0;
     for i in 0..RING_LEN {
         let d = &ring[(next + i) % RING_LEN];
@@ -2344,7 +2376,9 @@ fn fill_descriptors(mut ring: DmaAlignedMut<'_, [Desc; RING_LEN]>, t: &mut Trans
         } else {
             &ring[(i + 1) % RING_LEN] as *const Desc as u32
         };
-        let first = ring[i].flags & DESC_FIRST;
+        // The transfer's first descriptor alone is marked first: a refill after the ring wraps
+        // reuses slot 0 for a later part of the transfer.
+        let first = if t.linked == 0 { DESC_FIRST } else { 0 };
         let d = &mut ring[i];
         d.flags = DESC_OWN | DESC_CHAINED | first | if last { DESC_LAST } else { 0 };
         d.sizes = ((size + 3) & !3) as u32;
@@ -2353,6 +2387,7 @@ fn fill_descriptors(mut ring: DmaAlignedMut<'_, [Desc; RING_LEN]>, t: &mut Trans
         t.segs[t.seg].0 = ptr + size as u32;
         t.segs[t.seg].1 = rem - size;
         t.next_desc = (i + 1) % RING_LEN;
+        t.linked += 1;
     }
 
     #[cfg(soc_internal_memory_cached)]
@@ -2408,6 +2443,8 @@ fn module_hz(source: ClockSource, div: u8) -> u32 {
         ClockSource::Mpll => crate::clock::ll::mpll_clk_frequency(),
         #[cfg(not(esp32s31))]
         ClockSource::Pll160m => 160_000_000,
+        #[cfg(esp32p4)]
+        ClockSource::SdioPll => 200_000_000,
         //#[cfg(esp32p4)]
         // ClockSource::Apll => unimplemented!(),
         #[cfg(not(esp32p4))]

@@ -834,6 +834,14 @@ pub enum Event {
 }
 
 impl<'d> I2c<'d, Async> {
+    /// The interrupt handler [`Self::into_async`] bound, for a caller that binds the peripheral's interrupt
+    /// itself (`interrupt::enable_direct`) and calls it from there: it masks the peripheral's
+    /// interrupts and wakes the transfer's future.
+    #[instability::unstable]
+    pub fn async_handler(&self) -> crate::interrupt::InterruptHandler {
+        self.driver().info.async_handler
+    }
+
     /// Reconfigures the driver to operate in [`Blocking`] mode.
     ///
     /// See the [`Blocking`] documentation for an example on how to use this
