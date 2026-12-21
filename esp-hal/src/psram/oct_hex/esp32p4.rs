@@ -344,10 +344,11 @@ pub(crate) use start::*;
 #[cfg(code_in_psram)]
 mod start {
     use super::*;
+    #[cfg(not(psram_loaded_by_bootloader))]
+    use crate::ram;
     use crate::{
         clock::ll::MpllClkConfig,
         private::panic_free::stop,
-        ram,
         soc::{CACHE_MAP_L1_DCACHE, CACHE_MAP_L1_ICACHE_0, CACHE_MAP_L1_ICACHE_1},
         system::Cpu,
     };
@@ -362,6 +363,7 @@ mod start {
     /// `cache_hal_init_l2_cache` sequence, the mode set then the L2 cache emptied, every dirty line
     /// written back first; from internal RAM, so no fetch goes through the L2 cache meanwhile, with
     /// `MIE` clear.
+    #[cfg(not(psram_loaded_by_bootloader))]
     #[ram(unstable(checked))]
     pub(crate) fn use_128_byte_l2_lines() {
         unsafe extern "C" {
@@ -412,6 +414,7 @@ mod start {
 
     /// Invalidates the instruction caches over `addr..addr + size`, and the L2 cache behind them.
     /// The data cache lines of the copy are already written back, so the L2 cache holds the code.
+    #[cfg(not(psram_loaded_by_bootloader))]
     #[inline(always)]
     pub(crate) fn cache_invalidate_code(addr: u32, size: u32) {
         crate::soc::invalidate_cache_addr_unprotected(
@@ -430,8 +433,26 @@ mod start {
         }
     }
 
+    /// The PSRAM the second-stage bootloader started and mapped, see
+    /// `code_in_psram::start`: 0 if it mapped none. Records the MPLL and the PSRAM function clock
+    /// that [`start_psram`] set there in the clock tree, writing no register.
+    #[cfg(psram_loaded_by_bootloader)]
+    #[inline(always)]
+    pub(crate) fn loaded_psram_size() -> usize {
+        use core::sync::atomic::Ordering;
+        // SAFETY: as in `start_psram`: one core runs, its interrupts are masked, and `main` has
+        // not started.
+        let clocks = unsafe { ClockTree::unlocked() };
+        crate::soc::clocks::ADOPTING.store(true, Ordering::Relaxed);
+        crate::soc::clocks::mpll_clk_early_init(clocks, MPLL);
+        PsramInstance::Psram.function_clock_early_init_mpll(clocks);
+        crate::soc::clocks::ADOPTING.store(false, Ordering::Relaxed);
+        oct_hex::mapped_psram_size()
+    }
+
     /// Starts the MPLL and PSRAM through the clock tree, and maps PSRAM page i at window page i.
-    /// Returns the PSRAM size.
+    /// Returns the PSRAM size. With `psram-loaded-by-bootloader` the second-stage bootloader runs
+    /// it instead, through [`crate::psram::start_in_bootloader`].
     ///
     /// PSRAM holds its function clock, and through it the MPLL, for the life of the program.
     #[inline(always)]

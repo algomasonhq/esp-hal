@@ -393,8 +393,26 @@ fn configure_mpll_clk_early_impl(_clocks: &mut ClockTree, _config: MpllClkConfig
 
 #[inline(always)]
 fn enable_mpll_clk_early_impl(clocks: &mut ClockTree) {
+    if adopting() {
+        return;
+    }
     if let Some(config) = clocks.mpll_clk {
         start_mpll(config);
+    }
+}
+
+/// Set while the app's start-up records the clocks that the second-stage bootloader started with
+/// PSRAM (`psram-loaded-by-bootloader`): the early functions then keep the clock tree's state and
+/// write no register, as the MPLL and the PSRAM clock already run as they would set them.
+#[cfg(psram_loaded_by_bootloader)]
+pub(crate) static ADOPTING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+fn adopting() -> bool {
+    cfg_select! {
+        psram_loaded_by_bootloader => ADOPTING.load(core::sync::atomic::Ordering::Relaxed),
+        _ => false,
     }
 }
 
@@ -1052,7 +1070,9 @@ impl PsramInstance {
 
     #[inline(always)]
     fn enable_function_clock_early_impl(self, _clocks: &mut ClockTree) {
-        gate_psram_clock(true);
+        if !adopting() {
+            gate_psram_clock(true);
+        }
     }
 
     #[inline(always)]
@@ -1061,7 +1081,9 @@ impl PsramInstance {
         _clocks: &mut ClockTree,
         config: PsramFunctionClockConfig,
     ) {
-        select_psram_clock(config);
+        if !adopting() {
+            select_psram_clock(config);
+        }
     }
 }
 

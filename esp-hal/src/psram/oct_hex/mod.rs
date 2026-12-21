@@ -50,6 +50,26 @@ pub(super) fn write_psram_mmu_entry(entry_id: u32, page: u16) {
     });
 }
 
+/// The PSRAM the second-stage bootloader mapped: the PSRAM MMU's valid entries from entry 0, each
+/// a page, as [`mmu_map_psram`] maps them.
+#[cfg(psram_loaded_by_bootloader)]
+#[inline(always)]
+pub(super) fn mapped_psram_size() -> usize {
+    const MMU_PAGE_SIZE: usize = property!("mmu.page_size");
+    const ENTRIES: u32 = property!("mmu.entry_num");
+    let mut entry = 0;
+    while entry < ENTRIES {
+        MEMSPI2::regs()
+            .mmu_item_index()
+            .write(|w| unsafe { w.mmu_item_index().bits(entry) });
+        if !MEMSPI2::regs().mmu_item_content().read().valid().bit() {
+            break;
+        }
+        entry += 1;
+    }
+    entry as usize * MMU_PAGE_SIZE
+}
+
 /// Maps PSRAM physical pages into the virtual address space via MMU.
 ///
 /// ESP32-P4 has TWO independent MMUs:

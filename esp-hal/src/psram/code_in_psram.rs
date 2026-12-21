@@ -14,9 +14,11 @@
 use portable_atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::implem as chip;
+#[cfg(not(psram_loaded_by_bootloader))]
+use crate::private::panic_free::{load_word, shr};
 use crate::{
     peripherals::SPI0,
-    private::panic_free::{add, load_word, shl, shr, stop, store_word, sub},
+    private::panic_free::{add, shl, stop, store_word, sub},
 };
 
 /// The PSRAM size the chip reports.
@@ -33,12 +35,15 @@ unsafe extern "C" {
     pub(crate) static _psram_data_start: u8;
     pub(crate) static _psram_bss_start: u8;
     pub(crate) static _psram_bss_end: u8;
+    #[cfg(psram_loaded_by_bootloader)]
+    static _psram_code_end: u8;
 }
 
 /// Copies `len` bytes, a multiple of 4, from `src` to `dst`, both mapped and word-aligned.
 ///
 /// The loop moves eight words per pass, then the last words one at a time. It is in assembly so
 /// that the words stay in registers.
+#[cfg(not(psram_loaded_by_bootloader))]
 #[inline(always)]
 unsafe fn copy_words(src: *const u32, dst: *mut u32, len: u32) {
     let blocks = len & !31;
@@ -123,6 +128,7 @@ fn set_flash_entry(i: u32, page: Option<u32>, sensitive: bool) {
 ///
 /// `efuse::flash_encryption` reads through a byte slice with bounds checks, so this function reads
 /// the eFuse word itself.
+#[cfg(not(psram_loaded_by_bootloader))]
 #[inline(always)]
 fn flash_encrypted() -> bool {
     const FIELD: crate::efuse::EfuseField = crate::efuse::SPI_BOOT_CRYPT_CNT;
@@ -139,6 +145,7 @@ fn flash_encrypted() -> bool {
 /// The flash MMU, whose page size the bootloader sets from the image header.
 struct FlashMmu {
     page_shift: u32,
+    #[cfg(not(psram_loaded_by_bootloader))]
     sensitive: bool,
 }
 
@@ -147,6 +154,7 @@ impl FlashMmu {
     fn new() -> Self {
         Self {
             page_shift: crate::flash::mmu::mmu_page_size().trailing_zeros(),
+            #[cfg(not(psram_loaded_by_bootloader))]
             sensitive: flash_encrypted(),
         }
     }
@@ -161,6 +169,7 @@ impl FlashMmu {
         add(FLASH_WINDOW, shl(entry, self.page_shift))
     }
 
+    #[cfg(not(psram_loaded_by_bootloader))]
     #[inline(always)]
     fn map(&self, entry: u32, page: u32) {
         set_flash_entry(entry, Some(page), self.sensitive);
@@ -175,12 +184,14 @@ impl FlashMmu {
 }
 
 /// Reads flash words through one spare flash MMU entry, which it moves as reads cross pages.
+#[cfg(not(psram_loaded_by_bootloader))]
 struct FlashReader<'a> {
     mmu: &'a FlashMmu,
     entry: u32,
     page: u32,
 }
 
+#[cfg(not(psram_loaded_by_bootloader))]
 impl FlashReader<'_> {
     /// Maps the flash page of `offset`, and returns the address of `offset` in the window.
     #[inline(always)]
@@ -219,7 +230,41 @@ impl FlashReader<'_> {
     }
 }
 
+/// Adopts the PSRAM the second-stage bootloader started and the code it loaded there in the pass
+/// that checked the image: no flash read and no copy. Records the PSRAM's size from the PSRAM
+/// MMU's mapped entries, the code's extent from the link, and the app's flash offset from the last
+/// flash MMU entry, then zeroes the PSRAM statics. Stops if PSRAM is unmapped: a bootloader that
+/// does not load PSRAM.
+#[cfg(psram_loaded_by_bootloader)]
+#[unsafe(link_section = ".init")]
+#[inline(never)]
+pub(crate) fn start() {
+    chip::park_other_core();
+
+    let size = chip::loaded_psram_size();
+    if size == 0 {
+        stop();
+    }
+    SIZE.store(size, Ordering::Relaxed);
+    let start = super::EXTMEM_ORIGIN as u32;
+    let code_end = &raw const _psram_code_end as u32;
+    if code_end <= start || sub(code_end, start) > size as u32 {
+        stop();
+    }
+    CODE_SIZE.store(sub(code_end, start) as usize, Ordering::Relaxed);
+
+    let mmu = FlashMmu::new();
+    // The app's first page, see the bootloader contract in the module documentation.
+    let Some(page) = flash_entry(sub(FLASH_ENTRIES, 1)) else {
+        stop();
+    };
+    APP_OFFSET.store(shl(page, mmu.page_shift), Ordering::Relaxed);
+
+    zero_psram_statics(add(start, size as u32));
+}
+
 /// Starts PSRAM and copies the code into it.
+#[cfg(not(psram_loaded_by_bootloader))]
 #[unsafe(link_section = ".init")]
 #[inline(never)]
 pub(crate) fn start() {
@@ -299,6 +344,7 @@ pub(crate) fn unmap_flash() {
 }
 
 /// Copies each image segment that is linked in the PSRAM window from flash to its address.
+#[cfg(not(psram_loaded_by_bootloader))]
 #[inline(always)]
 fn copy_segments(flash: &mut FlashReader<'_>, app: u32, size: u32) {
     const WINDOW_SIZE: u32 = property!("mmu.entry_num") * property!("mmu.page_size");
@@ -332,8 +378,13 @@ fn copy_segments(flash: &mut FlashReader<'_>, app: u32, size: u32) {
     chip::cache_writeback(start, copied);
     chip::cache_invalidate_code(start, copied);
     CODE_SIZE.store(copied as usize, Ordering::Relaxed);
+    zero_psram_statics(end);
+}
 
-    // User code must not see a PSRAM static that is not zeroed.
+/// Zeroes `.bss.psram` and writes it back: user code must not see a PSRAM static that is not
+/// zeroed. `end` is the end of the mapped PSRAM.
+#[inline(always)]
+fn zero_psram_statics(end: u32) {
     let bss_start = &raw const _psram_bss_start as u32;
     let bss_end = &raw const _psram_bss_end as u32;
     if bss_start < bss_end {

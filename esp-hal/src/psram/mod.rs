@@ -151,6 +151,16 @@ unsafe fn set_psram_range(range: Range<usize>) {
     MAPPED_PSRAM_END.store(range.end, Ordering::Release);
 }
 
+/// Starts PSRAM at 250 MHz, maps it from the start of the PSRAM window, and returns its size: the
+/// sequence of the `code-in-psram` start-up, for a second-stage bootloader that loads the segments
+/// linked in PSRAM itself. The app it starts is built with `psram-loaded-by-bootloader`. Call it
+/// on one core, with interrupts masked and nothing in PSRAM read or written.
+#[cfg(all(esp32p4, code_in_psram))]
+#[instability::unstable]
+pub fn start_in_bootloader() -> usize {
+    implem::start_psram()
+}
+
 /// Enables externally-connected Pseudo-static RAM.
 pub struct Psram {
     _peri: PSRAM<'static>,

@@ -97,6 +97,16 @@ fn try_main() -> Result<(), Box<dyn Error>> {
         );
     }
 
+    if matches!(
+        cfg.get("ESP_HAL_CONFIG_PSRAM_LOADED_BY_BOOTLOADER"),
+        Some(esp_config::Value::Bool(true))
+    ) && !matches!(
+        cfg.get("ESP_HAL_CONFIG_CODE_IN_PSRAM"),
+        Some(esp_config::Value::Bool(true))
+    ) {
+        bail!("psram-loaded-by-bootloader needs code-in-psram");
+    }
+
     #[cfg(not(feature = "rt"))]
     let _ = cfg;
 

@@ -244,6 +244,14 @@ options:
       - value: false
     active: "psram_supports_code_in_psram"
 
+  - name: psram-loaded-by-bootloader
+    description: "With `code-in-psram`, the second-stage bootloader starts PSRAM and loads the
+      segments linked in it, in the pass that checks the image; the start-up then neither starts
+      PSRAM nor copies the code, and stops if the bootloader left PSRAM unmapped."
+    default:
+      - value: false
+    active: "esp32p4"
+
   - name: clear-crypto-secrets
     description: "Clear secret material (keys, exponents, intermediate results) from
       the crypto accelerator registers after each operation. Disabling
