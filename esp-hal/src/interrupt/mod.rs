@@ -232,8 +232,11 @@ impl InterruptStatus {
                 cfg_select! {
                     esp32p4 => {
                         if word == 4 {
-                            // Discontiguous, cannot be part of the standard status array
-                            return INTERRUPT_CORE0::regs().core_0_intr_status4().read().bits();
+                            // Discontiguous, and so are its sources: its bit 0 is the one whose map
+                            // register is the 133rd, `DMA2D_IN_CH2`, five past the 128th (TRM v1.0
+                            // table 14.4-1).
+                            return INTERRUPT_CORE0::regs().core_0_intr_status4().read().bits()
+                                << 5;
                         }
                     }
                     _ => {}
@@ -249,8 +252,11 @@ impl InterruptStatus {
                 cfg_select! {
                     esp32p4 => {
                         if word == 4 {
-                            // Discontiguous, cannot be part of the standard status array
-                            return INTERRUPT_CORE1::regs().core_1_intr_status4().read().bits();
+                            // Discontiguous, and so are its sources: its bit 0 is the one whose map
+                            // register is the 133rd, `DMA2D_IN_CH2`, five past the 128th (TRM v1.0
+                            // table 14.4-1).
+                            return INTERRUPT_CORE1::regs().core_1_intr_status4().read().bits()
+                                << 5;
                         }
                     }
                     _ => {}
