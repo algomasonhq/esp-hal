@@ -372,6 +372,9 @@ const POLL_LIMIT: u32 = 1_000_000;
 /// issued by this driver.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How long a changed card clock is given before the next command.
+const CLOCK_SETTLE: Duration = Duration::from_micros(10);
+
 /// Interval between DAT0 busy checks in async mode.
 const BUSY_POLL_INTERVAL: Duration = Duration::from_micros(100);
 
@@ -494,6 +497,10 @@ struct EngineSession {
     #[cfg(any(soc_internal_memory_cached, dma_can_access_psram))]
     bounce: bounce::Bounce,
     active_slot: Option<SlotId>,
+    /// Slots whose next command is to be led by the 80 clocks a card needs after power-up.
+    initialize: [bool; SLOT_COUNT],
+    /// When the card clock last changed has settled, until an operation has waited for it.
+    settled: Option<Instant>,
 }
 
 impl EngineSession {
@@ -501,25 +508,23 @@ impl EngineSession {
         #[cfg(any(soc_internal_memory_cached, dma_can_access_psram))]
         bounce: bounce::Bounce::INIT,
         active_slot: None,
+        initialize: [false; SLOT_COUNT],
+        settled: None,
     };
 
     fn select_and_apply(&mut self, slot: SlotId) -> Result<(), Error> {
-        let wait = SETTINGS.with(|s| {
+        SETTINGS.with(|s| {
             let idx = slot.index() as usize;
             let cached = &mut s.slots[idx];
             if self.active_slot == Some(slot) && !cached.dirty {
-                return Ok(false);
+                return Ok(());
             }
             self.program_slot_hw(slot, cached, s.module)?;
             cached.dirty = false;
             self.active_slot = Some(slot);
-            Ok(true)
-        })?;
-
-        if wait {
-            crate::rom::ets_delay_us(10);
-        }
-        Ok(())
+            self.settled = Some(Instant::now() + CLOCK_SETTLE);
+            Ok(())
+        })
     }
 
     fn program_slot_hw(
@@ -591,9 +596,10 @@ impl EngineSession {
     fn apply_clock_update(&mut self, id: SlotId) -> Result<(), Error> {
         let r = SDHOST::regs();
         r.cmdarg().write(|w| unsafe { w.bits(0) });
+        // No data moves while the session is held, so there is none to wait for; a card left busy by a
+        // write that was given up ends its busy only on the clocks this gives it.
         r.cmd().write(|w| unsafe {
             w.update_clock_registers_only().set_bit();
-            w.wait_prvdata_complete().set_bit();
             w.card_number().bits(id.index());
             w.start_cmd().set_bit()
         });
@@ -699,6 +705,7 @@ impl EngineSession {
         flags: CommandFlags,
     ) -> Result<(), Error> {
         let r = SDHOST::regs();
+        let initialize = core::mem::take(&mut self.initialize[slot.index() as usize]);
         r.cmdarg().write(|w| unsafe { w.bits(arg) });
         r.cmd().write(|w| unsafe {
             w.index().bits(index);
@@ -707,7 +714,10 @@ impl EngineSession {
             w.response_length()
                 .bit(matches!(resp_len, ResponseLen::Long));
             w.check_response_crc().bit(check_crc);
-            w.wait_prvdata_complete().bit(flags.wait_complete);
+            // The reset that follows the 80 clocks is taken in any state, busy too.
+            w.wait_prvdata_complete()
+                .bit(flags.wait_complete && !initialize);
+            w.send_initialization().bit(initialize);
             w.stop_abort_cmd().bit(flags.stop_abort);
             w.use_hole().set_bit();
             w.card_number().bits(slot.index());
@@ -1017,12 +1027,19 @@ fn with_engine_try<R>(
 ) -> Result<R, BlockingError> {
     let mut session = ENGINE.try_lock().map_err(|_| BlockingError::Busy)?;
     session.select_and_apply(slot).map_err(BlockingError::Op)?;
+    if let Some(settled) = session.settled.take() {
+        while Instant::now() < settled {}
+    }
     f(&mut session).map_err(BlockingError::Op)
 }
 
 async fn lock_engine(slot: SlotId) -> Result<MutexGuard<'static, RawMutex, EngineSession>, Error> {
     let mut guard = ENGINE.lock().await;
     guard.select_and_apply(slot)?;
+    if let Some(settled) = guard.settled {
+        wait_until(settled).await;
+        guard.settled = None;
+    }
     Ok(guard)
 }
 
@@ -1993,11 +2010,12 @@ impl<'d, const S: u8> sdio::MmcBus for Slot<'d, S, Async> {
     }
 
     async fn init_idle(&mut self, hz: u32) -> Result<(), MmcError> {
-        let mut session = ENGINE.lock().await;
         self.validate_pins().map_err(|_| MmcError::Other)?;
         self.set_bus_low_level(BusWidth::Bit1, hz)?;
-        session.select_and_apply(slot_id(S))?;
-        session.send_init_sequence(slot_id(S))?;
+        let mut session = lock_engine(slot_id(S)).await?;
+        // The controller sends the 80 clocks itself in front of the next command, whose interrupt ends
+        // both: nothing waits for the clocks alone.
+        session.initialize[S as usize] = true;
         Ok(())
     }
 
@@ -2119,6 +2137,9 @@ fn abort_transfer() {
     r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
     r.idinten().write(|w| unsafe { w.bits(0) });
     disable_idmac();
+    // The controller may still be sending or waiting for the card, and takes no command until then.
+    r.ctrl().modify(|_, w| w.controller_reset().set_bit());
+    let _ = poll_until(|| !r.ctrl().read().controller_reset().bit_is_set());
     let _ = reset_transfer();
     TRANSFER.with(|ts| *ts = TransferState::IDLE);
 }
