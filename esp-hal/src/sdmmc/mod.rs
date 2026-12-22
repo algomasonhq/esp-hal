@@ -1245,9 +1245,15 @@ fn arm_transfer(expect_data: bool, multiblock: bool, transfer: Option<Transfer>)
     });
 }
 
-/// SDMMC interrupt handler: refills the IDMAC ring and wakes the task.
 #[handler]
 fn on_interrupt() {
+    serve_interrupt();
+}
+
+/// The SDMMC interrupt's work: refills the IDMAC ring and wakes the task. For the entry of a
+/// caller that took the slot async by [`Slot::into_async_on_line`]; nothing else calls it.
+#[instability::unstable]
+pub fn serve_interrupt() {
     let r = SDHOST::regs();
     let pending = r.mintsts().read().bits();
     let idsts = r.idsts().read().bits();
@@ -1818,13 +1824,38 @@ impl<'d, const S: u8> Slot<'d, S, Blocking> {
     ///
     /// Binds the `SDHOST` interrupt handler and enables interrupt delivery.
     pub fn into_async(self) -> Slot<'d, S, Async> {
+        crate::interrupt::bind_handler(Interrupt::SDIO_HOST, on_interrupt);
+        self.awaiting()
+    }
+
+    /// [`Self::into_async`], the interrupt routed to `line` of this core and to none of any other's.
+    /// The caller has bound the line to an entry of its own, which calls [`serve_interrupt`] and
+    /// nothing else.
+    #[cfg(interrupt_controller = "clic")]
+    #[instability::unstable]
+    pub fn into_async_on_line(
+        self,
+        line: crate::interrupt::DirectBindableCpuInterrupt,
+    ) -> Slot<'d, S, Async> {
+        let here = crate::system::Cpu::current();
+        for cpu in crate::system::Cpu::all() {
+            if cpu == here {
+                crate::interrupt::map_raw(cpu, Interrupt::SDIO_HOST, line as u32);
+            } else {
+                crate::interrupt::disable(cpu, Interrupt::SDIO_HOST);
+            }
+        }
+        self.awaiting()
+    }
+
+    /// The slot with the controller's interrupt on, its handler bound.
+    fn awaiting(self) -> Slot<'d, S, Async> {
         let r = SDHOST::regs();
         r.rintsts().write(|w| unsafe { w.bits(0xFFFF_FFFF) });
         r.idsts().write(|w| unsafe { w.bits(0xFFFF_FFFF) });
         r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
         r.idinten().write(|w| unsafe { w.bits(0) });
         r.ctrl().modify(|_, w| w.int_enable().set_bit());
-        crate::interrupt::bind_handler(Interrupt::SDIO_HOST, on_interrupt);
 
         Slot {
             config: self.config,
