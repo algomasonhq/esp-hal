@@ -596,6 +596,8 @@ pub(crate) mod rt {
 
     use super::*;
     use crate::interrupt::InterruptStatus;
+    #[cfg(interrupt_controller = "clic")]
+    use crate::time::{Duration, Instant};
 
     /// The total number of interrupts.
     #[cfg(not(interrupt_controller = "clic"))]
@@ -654,6 +656,69 @@ pub(crate) mod rt {
         }
     }
 
+    /// How long the line may stay raised after a handler has cleared its source: two periods of the
+    /// 32 kHz slow clock, the slowest a source's registers are synchronised to.
+    #[cfg(interrupt_controller = "clic")]
+    const CLEARED_IN: Duration = Duration::from_micros(62);
+
+    /// An interrupt was taken and no source routed to it is raised. Its line may have dropped
+    /// since, or another source on it risen, and then there is nothing to do or the interrupt is
+    /// taken again.
+    ///
+    /// # Panics
+    ///
+    /// When the line stays raised with no source that answers for it: nothing would ever end it,
+    /// and the core would take it again for good.
+    #[cfg(interrupt_controller = "clic")]
+    #[cold]
+    #[crate::ram]
+    fn unclaimed(cpu_interrupt: u32, prio: u32) {
+        let cpu = Cpu::current();
+        let taken = Instant::now();
+        while taken.elapsed() < CLEARED_IN {
+            let claimed = || {
+                InterruptStatus::current()
+                    .iterator()
+                    .any(|interrupt| crate::interrupt::should_handle(cpu, interrupt as u32, prio))
+            };
+            if !cpu_int::is_raised_raw(cpu_interrupt) || claimed() {
+                return;
+            }
+        }
+        panic!(
+            "CPU interrupt {} stays raised by no known source, status {:x?}",
+            cpu_interrupt,
+            InterruptStatus::raw(cpu)
+        );
+    }
+
+    /// Runs the handler of each source raised in `status` and routed to this CPU at `prio`.
+    ///
+    /// # Safety
+    ///
+    /// Called from the handler of `cpu_intr`, at its level.
+    #[inline(always)]
+    unsafe fn run_handlers(status: InterruptStatus, cpu_intr: CpuInterrupt, prio: u8) {
+        let mine = |interrupt: Interrupt| {
+            crate::interrupt::should_handle(Cpu::current(), interrupt as u32, prio as u32)
+        };
+        let handle = |interrupt: Interrupt| unsafe {
+            (crate::soc::pac::__EXTERNAL_INTERRUPTS[interrupt as usize]._handler)()
+        };
+
+        let mut claimed = false;
+        for interrupt in status.iterator() {
+            if mine(interrupt) {
+                handle(interrupt);
+                claimed = true;
+            }
+        }
+        #[cfg(interrupt_controller = "clic")]
+        if !claimed {
+            unclaimed(cpu_intr as u32, prio as u32);
+        }
+    }
+
     #[unsafe(no_mangle)]
     #[crate::ram]
     unsafe fn handle_interrupts(cpu_intr: CpuInterrupt) {
@@ -684,16 +749,6 @@ pub(crate) mod rt {
             }
         }
 
-        let handle_interrupts = || unsafe {
-            for interrupt in status.iterator().filter(|&interrupt| {
-                crate::interrupt::should_handle(Cpu::current(), interrupt as u32, prio as u32)
-            }) {
-                let handler = crate::soc::pac::__EXTERNAL_INTERRUPTS[interrupt as usize]._handler;
-
-                handler();
-            }
-        };
-
         // Do not enable nesting on the highest priority level. Older interrupt controllers couldn't
         // properly mask the highest priority interrupt, and for CLIC we don't want to waste
         // the cycles it takes to enable nesting unnecessarily.
@@ -704,14 +759,14 @@ pub(crate) mod rt {
                 // stack guard watchpoints, disabled after this handler returns.
                 #[cfg(interrupt_controller = "clic")]
                 let triggers_enabled = crate::debugger::triggers_enabled_on_mret();
-                riscv::interrupt::nested(handle_interrupts);
+                riscv::interrupt::nested(|| run_handlers(status, cpu_intr, prio));
                 #[cfg(interrupt_controller = "clic")]
                 if triggers_enabled {
                     crate::debugger::enable_triggers_on_mret();
                 }
             }
         } else {
-            handle_interrupts();
+            unsafe { run_handlers(status, cpu_intr, prio) };
         }
 
         cfg_select! {

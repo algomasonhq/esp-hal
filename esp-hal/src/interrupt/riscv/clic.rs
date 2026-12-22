@@ -54,6 +54,17 @@ pub(super) fn clear_raw(cpu_interrupt: u32) {
         .write(|w| w.int_ip().clear_bit());
 }
 
+/// Whether the line of a level-triggered CPU interrupt is raised.
+#[cfg(feature = "rt")]
+pub(super) fn is_raised_raw(cpu_interrupt: u32) -> bool {
+    // Lower 16 interrupts are reserved for CLINT, which is currently not implemented.
+    let clic = unsafe { CLIC::steal() };
+    clic.int_ip(cpu_interrupt as usize)
+        .read()
+        .int_ip()
+        .bit_is_set()
+}
+
 pub(super) fn cpu_interrupt_priority_raw(cpu_interrupt: u32) -> u8 {
     // Lower 16 interrupts are reserved for CLINT, which is currently not implemented.
     let clic = unsafe { CLIC::steal() };

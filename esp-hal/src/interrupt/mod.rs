@@ -270,6 +270,12 @@ impl InterruptStatus {
         }
     }
 
+    /// The status words of `cpu`, the bits that name no [`Interrupt`] included.
+    #[cfg(all(feature = "rt", interrupt_controller = "clic"))]
+    pub(crate) fn raw(cpu: Cpu) -> [u32; STATUS_WORDS] {
+        core::array::from_fn(|word| Self::interrupt_status_word(cpu, word))
+    }
+
     /// Returns the status of peripheral interrupts.
     ///
     /// A status bit with no [`Interrupt`] variant reads as clear.
