@@ -512,6 +512,13 @@ impl EngineSession {
         settled: None,
     };
 
+    /// After the controller's reset, no command for as long as after a change of the card clock.
+    fn give_time_to_a_reset(&mut self) {
+        if RESET.swap(false, Ordering::Relaxed) {
+            self.settled = Some(Instant::now() + CLOCK_SETTLE);
+        }
+    }
+
     fn select_and_apply(&mut self, slot: SlotId) -> Result<(), Error> {
         SETTINGS.with(|s| {
             let idx = slot.index() as usize;
@@ -769,7 +776,11 @@ impl EngineSession {
             .write(|w| unsafe { w.bits(idle_intmask() | INTMASK_CMD) });
 
         self.issue_command(slot, index, arg, resp_len, check_crc, flags)?;
-        wait_result().await?;
+        if let Err(error) = wait_result().await {
+            DropGuard::dismiss(guard);
+            end_transfer();
+            return Err(error);
+        }
         let resp = read_response(resp_len);
         if flags.busy {
             wait_busy_poll().await?;
@@ -810,7 +821,11 @@ impl EngineSession {
             .write(|w| unsafe { w.bits(idle_intmask() | INTMASK_DATA) });
 
         self.issue_data_command(slot, index, arg, write, auto_stop)?;
-        wait_result().await?;
+        if let Err(error) = wait_result().await {
+            DropGuard::dismiss(guard);
+            end_transfer();
+            return Err(error);
+        }
         if write {
             wait_busy_async().await?;
         }
@@ -1027,6 +1042,7 @@ fn with_engine_try<R>(
 ) -> Result<R, BlockingError> {
     let mut session = ENGINE.try_lock().map_err(|_| BlockingError::Busy)?;
     session.select_and_apply(slot).map_err(BlockingError::Op)?;
+    session.give_time_to_a_reset();
     if let Some(settled) = session.settled.take() {
         while Instant::now() < settled {}
     }
@@ -1036,6 +1052,7 @@ fn with_engine_try<R>(
 async fn lock_engine(slot: SlotId) -> Result<MutexGuard<'static, RawMutex, EngineSession>, Error> {
     let mut guard = ENGINE.lock().await;
     guard.select_and_apply(slot)?;
+    guard.give_time_to_a_reset();
     if let Some(settled) = guard.settled {
         wait_until(settled).await;
         guard.settled = None;
@@ -2162,17 +2179,31 @@ fn wait_command_accepted() -> Result<(), Error> {
     Err(Error::Timeout)
 }
 
-/// Masks interrupts, tears down the IDMAC and clears transfer state.
-fn abort_transfer() {
+/// Ends an operation the controller gave a result for: masks interrupts, tears down the IDMAC and
+/// clears transfer state.
+fn end_transfer() {
     let r = SDHOST::regs();
     r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
     r.idinten().write(|w| unsafe { w.bits(0) });
     disable_idmac();
-    // The controller may still be sending or waiting for the card, and takes no command until then.
-    r.ctrl().modify(|_, w| w.controller_reset().set_bit());
-    let _ = poll_until(|| !r.ctrl().read().controller_reset().bit_is_set());
     let _ = reset_transfer();
     TRANSFER.with(|ts| *ts = TransferState::IDLE);
+}
+
+/// Set as [`abort_transfer`] resets the controller, until the next operation has given the reset time.
+static RESET: AtomicBool = AtomicBool::new(false);
+
+/// Ends an operation left without a result. The controller may still be sending or waiting for the
+/// card, and takes no command until it is reset. The reset reaches the side of it that runs on the
+/// card clock after its bit has cleared, and a command given before that vanishes: the next one waits
+/// [`CLOCK_SETTLE`] first, four periods of a 400 kHz clock.
+fn abort_transfer() {
+    let r = SDHOST::regs();
+    r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
+    r.ctrl().modify(|_, w| w.controller_reset().set_bit());
+    let _ = poll_until(|| !r.ctrl().read().controller_reset().bit_is_set());
+    RESET.store(true, Ordering::Relaxed);
+    end_transfer();
 }
 
 /// Awaits the terminal result the interrupt handler records.
