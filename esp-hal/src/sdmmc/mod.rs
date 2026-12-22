@@ -965,6 +965,8 @@ const IDINTEN_ALL: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 8) | 
 struct TransferState {
     transfer: Option<Transfer>,
     result: Option<Result<(), Error>>,
+    /// What went wrong with the command's response, until the controller is done with the command.
+    refused: Option<Error>,
     expect_data: bool,
     multiblock: bool,
     over_seen: bool,
@@ -977,6 +979,7 @@ impl TransferState {
     const IDLE: Self = TransferState {
         transfer: None,
         result: None,
+        refused: None,
         expect_data: false,
         multiblock: false,
         over_seen: false,
@@ -1252,6 +1255,7 @@ fn arm_transfer(expect_data: bool, multiblock: bool, transfer: Option<Transfer>)
         *ts = TransferState {
             transfer,
             result: None,
+            refused: None,
             expect_data,
             multiblock,
             over_seen: false,
@@ -1303,7 +1307,16 @@ pub fn serve_interrupt() {
                     } else {
                         None
                     });
-                if let Some(e) = err {
+                if let Some(
+                    e
+                    @ (Error::ResponseTimeout | Error::ResponseCrc | Error::ResponseError),
+                ) = err
+                    && pending & EVT_CMD_DONE == 0
+                {
+                    // Reported some card clocks before the controller is done with the command. The next
+                    // one, armed in between, would take that end for its own.
+                    ts.refused = Some(e);
+                } else if let Some(e) = ts.refused.take().or(err) {
                     ts.result = Some(Err(e));
                 } else if ts.expect_data {
                     if pending & EVT_DATA_OVER != 0 {
