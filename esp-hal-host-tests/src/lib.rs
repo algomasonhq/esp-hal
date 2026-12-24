@@ -16,6 +16,7 @@ macro_rules! debug {
 
 mod bus_clock_order;
 mod ipc;
+mod sdmmc_events;
 
 // The included files name their dependencies as `crate::` items.
 #[path = "../../esp-rtos/src/run_queue.rs"]

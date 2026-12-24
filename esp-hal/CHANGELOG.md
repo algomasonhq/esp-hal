@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SDMMC: a slot that becomes async or blocking no longer clears, masks or unroutes the interrupts of the other slot, and a status bit is cleared before the task it wakes can start the next command.
 
 ### Removed
 

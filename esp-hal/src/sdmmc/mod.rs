@@ -74,6 +74,8 @@ mod chip_specific;
 
 #[cfg(any(soc_internal_memory_cached, dma_can_access_psram))]
 mod bounce;
+mod events;
+use events::Events;
 
 /// Card clock source feeding the controller's divider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -772,8 +774,7 @@ impl EngineSession {
 
         r.rintsts().write(|w| unsafe { w.bits(INTMASK_CMD) });
         arm_transfer(false, false, None);
-        r.intmask()
-            .write(|w| unsafe { w.bits(idle_intmask() | INTMASK_CMD) });
+        engine_waits_for(INTMASK_CMD);
 
         self.issue_command(slot, index, arg, resp_len, check_crc, flags)?;
         if let Err(error) = wait_result().await {
@@ -817,8 +818,7 @@ impl EngineSession {
 
         arm_transfer(true, auto_stop, Some(t));
         r.idinten().write(|w| unsafe { w.bits(IDINTEN_ALL) });
-        r.intmask()
-            .write(|w| unsafe { w.bits(idle_intmask() | INTMASK_DATA) });
+        engine_waits_for(INTMASK_DATA);
 
         self.issue_data_command(slot, index, arg, write, auto_stop)?;
         if let Err(error) = wait_result().await {
@@ -1242,11 +1242,21 @@ fn slot_info(id: SlotId) -> &'static SlotInfo {
     &SLOT_INFO[id.index() as usize]
 }
 
-/// Interrupt mask kept armed while idle: card-detect plus the SDIO card
-/// interrupt of any slot that is listening. Preserves listening across
-/// transfers (the transfer paths OR their bits onto this base).
-fn idle_intmask() -> u32 {
-    SDHOST::regs().intmask().read().bits() & (EVT_IO_SLOT0 | EVT_IO_SLOT1) | INTMASK_IDLE
+/// Every write of `intmask` comes from here, under the lock: the slots may be used from both cores.
+static EVENTS: NonReentrantMutex<Events> = NonReentrantMutex::new(Events::NONE);
+
+fn change_events<R>(change: impl FnOnce(&mut Events) -> R) -> R {
+    EVENTS.with(|events| {
+        let result = change(events);
+        let bits = INTMASK_IDLE | events.mask();
+        SDHOST::regs().intmask().write(|w| unsafe { w.bits(bits) });
+        result
+    })
+}
+
+/// Unmasks `bits` for the engine's operation, and nothing else of the engine's: none once it ended.
+fn engine_waits_for(bits: u32) {
+    change_events(|events| events.engine_waits_for(bits));
 }
 
 /// Arms `TRANSFER` for a new operation and clears stale status.
@@ -1278,6 +1288,10 @@ pub fn serve_interrupt() {
     let r = SDHOST::regs();
     let pending = r.mintsts().read().bits();
     let idsts = r.idsts().read().bits();
+    // Cleared before they are served: the task woken below may be on the other core, and the end of
+    // the next command it sends must not be cleared as this one's.
+    r.rintsts().write(|w| unsafe { w.bits(pending) });
+    r.idsts().write(|w| unsafe { w.bits(idsts) });
 
     TRANSFER.with(|ts| {
         if ts.wait_busy {
@@ -1337,14 +1351,14 @@ pub fn serve_interrupt() {
         if ts.result.is_some() {
             ts.wait_busy = false;
             ts.transfer = None;
-            r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
+            engine_waits_for(0);
             r.idinten().write(|w| unsafe { w.bits(0) });
             ts.waker.wake();
         }
     });
 
     // SDIO card interrupt (edge-triggered): latch it and wake. The write-1-clear
-    // of `rintsts` below disarms the edge, so it won't refire until the card
+    // of `rintsts` above disarmed the edge, so it won't refire until the card
     // signals again; no need to mask. The waiter consumes the latch on wake.
     if pending & EVT_IO_SLOT0 != 0 {
         SLOT_STATE[0].io_pending.store(true, Ordering::Release);
@@ -1360,10 +1374,6 @@ pub fn serve_interrupt() {
         SLOT_STATE[0].cd_waker.wake();
         SLOT_STATE[1].cd_waker.wake();
     }
-
-    // Write-1-clear the bits handled this pass.
-    r.rintsts().write(|w| unsafe { w.bits(pending) });
-    r.idsts().write(|w| unsafe { w.bits(idsts) });
 }
 
 /// SDMMC / SDIO host controller driver.
@@ -1878,14 +1888,22 @@ impl<'d, const S: u8> Slot<'d, S, Blocking> {
         self.awaiting()
     }
 
-    /// The slot with the controller's interrupt on, its handler bound.
+    /// The slot with the controller's interrupt on, its handler bound. Only the slot's own card
+    /// interrupt is cleared: the other slot may be in the middle of an operation, or have a card
+    /// interrupt nobody has taken yet, and every operation clears what it waits for as it starts.
     fn awaiting(self) -> Slot<'d, S, Async> {
         let r = SDHOST::regs();
-        r.rintsts().write(|w| unsafe { w.bits(0xFFFF_FFFF) });
-        r.idsts().write(|w| unsafe { w.bits(0xFFFF_FFFF) });
-        r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
-        r.idinten().write(|w| unsafe { w.bits(0) });
-        r.ctrl().modify(|_, w| w.int_enable().set_bit());
+        let id = slot_id(S);
+        r.rintsts()
+            .write(|w| unsafe { w.bits(slot_info(id).io_event) });
+        SLOT_STATE[id.index() as usize]
+            .io_pending
+            .store(false, Ordering::Release);
+        change_events(|events| {
+            if events.slot_awaits(id.index()) {
+                r.ctrl().modify(|_, w| w.int_enable().set_bit());
+            }
+        });
 
         Slot {
             config: self.config,
@@ -1904,11 +1922,18 @@ impl<'d, const S: u8> Slot<'d, S, Blocking> {
 impl<'d, const S: u8> Slot<'d, S, Async> {
     /// Reconfigures the slot back to [`Blocking`] mode.
     pub fn into_blocking(self) -> Slot<'d, S, Blocking> {
-        let r = SDHOST::regs();
-        r.ctrl().modify(|_, w| w.int_enable().clear_bit());
-        r.intmask().write(|w| unsafe { w.bits(0) });
-        r.idinten().write(|w| unsafe { w.bits(0) });
-        crate::interrupt::disable(crate::system::Cpu::current(), Interrupt::SDIO_HOST);
+        let id = slot_id(S);
+        change_events(|events| {
+            // The interrupt stays on, and where it is, for as long as the other slot awaits it.
+            if events.slot_leaves(id.index(), slot_info(id).io_event) {
+                SDHOST::regs()
+                    .ctrl()
+                    .modify(|_, w| w.int_enable().clear_bit());
+                for cpu in crate::system::Cpu::all() {
+                    crate::interrupt::disable(cpu, Interrupt::SDIO_HOST);
+                }
+            }
+        });
 
         Slot {
             config: self.config,
@@ -2196,7 +2221,7 @@ fn wait_command_accepted() -> Result<(), Error> {
 /// clears transfer state.
 fn end_transfer() {
     let r = SDHOST::regs();
-    r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
+    engine_waits_for(0);
     r.idinten().write(|w| unsafe { w.bits(0) });
     disable_idmac();
     let _ = reset_transfer();
@@ -2212,7 +2237,7 @@ static RESET: AtomicBool = AtomicBool::new(false);
 /// [`CLOCK_SETTLE`] first, four periods of a 400 kHz clock.
 fn abort_transfer() {
     let r = SDHOST::regs();
-    r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
+    engine_waits_for(0);
     r.ctrl().modify(|_, w| w.controller_reset().set_bit());
     let _ = poll_until(|| !r.ctrl().read().controller_reset().bit_is_set());
     RESET.store(true, Ordering::Relaxed);
@@ -2257,8 +2282,7 @@ async fn wait_busy_async() -> Result<(), Error> {
         };
     });
     r.rintsts().write(|w| unsafe { w.bits(EVT_SBE) });
-    r.intmask()
-        .write(|w| unsafe { w.bits(idle_intmask() | EVT_SBE) });
+    engine_waits_for(EVT_SBE);
 
     // Close the arm race: if busy cleared between the check above and the
     // unmask, the rising edge is already gone, so bail out instead of
@@ -2272,7 +2296,7 @@ async fn wait_busy_async() -> Result<(), Error> {
 
     // Restore: stop generating the BCI and re-mask the shared SBE bit.
     r.cardthrctl().modify(|_, w| w.cardclrinten().clear_bit());
-    r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
+    engine_waits_for(0);
     res
 }
 
@@ -2576,9 +2600,7 @@ impl Future for WaitForInterruptFuture {
         // Register before consuming so an edge racing the check wakes us.
         SLOT_STATE[self.slot].io_waker.register(cx.waker());
 
-        SDHOST::regs()
-            .intmask()
-            .modify(|rd, w| unsafe { w.bits(rd.bits() | self.bit) });
+        change_events(|events| events.listen(self.bit, true));
 
         if SLOT_STATE[self.slot]
             .io_pending
@@ -2593,8 +2615,6 @@ impl Future for WaitForInterruptFuture {
 
 impl Drop for WaitForInterruptFuture {
     fn drop(&mut self) {
-        SDHOST::regs()
-            .intmask()
-            .modify(|rd, w| unsafe { w.bits(rd.bits() & !self.bit) });
+        change_events(|events| events.listen(self.bit, false));
     }
 }
